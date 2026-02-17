@@ -1,14 +1,20 @@
+// src/lib/gemini.ts
 import { GoogleGenerativeAI } from "@google/generative-ai";
-import { SCHOOL_MANUAL } from "@/lib/knowledge";
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || "");
+const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
+const genAI = new GoogleGenerativeAI(apiKey);
 
-export const model = genAI.getGenerativeModel({
-    model: "gemini-2.0-flash",
-    systemInstruction: `Ets un assistent logístic. Usa aquest manual resumit: ${SCHOOL_MANUAL}`,
-    generationConfig: {
-        maxOutputTokens: 1000,
-        temperature: 0.8,
-    },
-});
-
+export const getModel = (dynamicContext: string) => {
+    return genAI.getGenerativeModel({
+        // Provem el model estàndard 2.0
+        model: "gemini-2.0-flash",
+        systemInstruction: {
+            role: "system",
+            parts: [{ text: dynamicContext }]
+        },
+        generationConfig: {
+            maxOutputTokens: 1000, // Limitem la sortida per no gastar quota
+            temperature: 0.7,
+        },
+    });
+};

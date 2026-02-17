@@ -1,18 +1,19 @@
 "use server";
 
-import { model } from "@/lib/gemini";
+import { getModel } from "@/lib/gemini";
+import { getRelevantContext } from "@/lib/vectorStore"; // <-- Changed to Vector Store
 import { prisma } from "@/lib/prisma";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 
 export async function sendMessage(conversationId: string, content: string) {
+    // 1. Verificació d'usuari (Seguretat)
     const session = await getServerSession(authOptions);
 
     if (!session?.user?.email) {
         throw new Error("No s'ha trobat email a la sessió. Torna a fer login.");
     }
 
-    // Busquem l'usuari per email si l'id no ve a la sessió (fallback actiu)
     const dbUser = await prisma.user.findUnique({
         where: { email: session.user.email }
     });
@@ -24,6 +25,7 @@ export async function sendMessage(conversationId: string, content: string) {
     const userId = dbUser.id;
     let chatId = conversationId;
 
+    // 2. Gestió de nova conversa
     if (chatId === "new") {
         const newConv = await prisma.conversation.create({
             data: {
@@ -32,73 +34,117 @@ export async function sendMessage(conversationId: string, content: string) {
             },
         });
         chatId = newConv.id;
+    } else {
+        // Si la conversa ja existeix, actualitzem la data
+        await prisma.conversation.update({
+            where: { id: chatId },
+            data: { updatedAt: new Date() },
+        });
     }
 
-    // 3. Fetch message history
+    // 3. Recuperar historial (LIMITAT per estalviar tokens)
+    // OPTIMIZATION: Reduced from -10 to -4 to prevent Google Gemini 429 Rate Limits
     const history = await prisma.message.findMany({
         where: { conversationId: chatId },
         orderBy: { createdAt: "asc" },
+        take: -2,
     });
 
-    // 4. Prepare Gemini chat
+    // 4. LÒGICA OPTIMITZADA (RAG - Vector Search)
+    // En lloc de carregar tot el manual, busquem vectors semàntics
+    const relevantContext = await getRelevantContext(content);
+    console.log(`[RAG] User Query: "${content}"`);
+    console.log(`[RAG] Retrieved Context Length: ${relevantContext.length} chars`);
+
+    // 5. Inicialitzem el model amb aquest context específic
+    const model = getModel(relevantContext);
+
+    // 6. Iniciem el xat amb l'historial previ
     const chat = model.startChat({
-        history: history.map((msg: { role: string; content: string }) => ({
-            role: msg.role === "user" ? "user" : "model",
+        history: history.map((msg) => ({
+            role: msg.role === "assistant" ? "model" : "user", // "assistant" a la DB -> "model" a l'API
             parts: [{ text: msg.content }],
         })),
     });
 
-    // 5. Send message and get response
-    const result = await chat.sendMessage(content);
-    const responseText = result.response.text();
+    // 7. Enviem el missatge i esperem resposta
+    // Helper: Delay utility
+    const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-    // 6. Save messages to database (SQLite compatibility: individual create)
-    await prisma.message.create({
-        data: { conversationId: chatId, role: "user", content },
-    });
+    // 7. Enviem el missatge i esperem resposta (AMB RETRY LOOP)
+    let responseText = "";
 
-    await prisma.message.create({
-        data: { conversationId: chatId, role: "assistant", content: responseText },
-    });
+    try {
+        let attempts = 0;
+        const maxAttempts = 3;
 
-    // 7. Update conversation timestamp
-    await prisma.conversation.update({
-        where: { id: chatId },
-        data: { updatedAt: new Date() },
-    });
+        while (true) {
+            try {
+                const result = await chat.sendMessage(content);
+                responseText = result.response.text();
+                break; // Èxit, sortim del bucle
+            } catch (apiError: any) {
+                attempts++;
+                const isRateLimit = apiError.message?.includes("429") || apiError.message?.includes("Resource exhausted");
 
-    return { text: responseText, chatId };
+                if (isRateLimit && attempts < maxAttempts) {
+                    const waitTime = 2000 * attempts;
+                    console.warn(`[Gemini] Rate limit hit. Retrying in ${waitTime}ms (Attempt ${attempts}/${maxAttempts})...`);
+                    await delay(waitTime);
+                    continue;
+                }
+                // Si no és Error 429 o ja hem fet tots els intents, llancem l'error
+                throw apiError;
+            }
+        }
+
+        // 8. Guardem a la base de dades
+        // Guardem missatge usuari
+        await prisma.message.create({
+            data: { conversationId: chatId, role: "user", content },
+        });
+
+        // Guardem resposta assistent
+        await prisma.message.create({
+            data: { conversationId: chatId, role: "assistant", content: responseText },
+        });
+
+        return { text: responseText, chatId };
+
+    } catch (error: any) {
+        console.error("Error Gemini:", error);
+
+        // Gestió d'errors amigable
+        if (error.message?.includes("429") || error.message?.includes("Resource exhausted")) {
+            return { text: "Estic rebent massa consultes de cop. Torna-ho a provar en uns segons.", chatId };
+        }
+        throw new Error("Error connectant amb l'assistent.");
+    }
 }
 
 export async function deleteConversation(id: string) {
     const session = await getServerSession(authOptions);
-    if (!session) throw new Error("Unauthorized");
+    if (!session?.user?.email) throw new Error("Unauthorized");
 
-    // Busquem la conversa per verificar propietat
+    const dbUser = await prisma.user.findUnique({
+        where: { email: session.user.email }
+    });
+
     const conv = await prisma.conversation.findUnique({
         where: { id },
     });
 
-    if (!conv) return;
-
-    // Verifiquem que l'usuari és el propietari (fallback amb email si no hi ha id a session)
-    const dbUser = await prisma.user.findUnique({
-        where: { email: session.user.email! }
-    });
-
-    if (conv.userId !== dbUser?.id) {
-        throw new Error("No tens permís per eliminar aquesta conversa.");
+    if (!conv || conv.userId !== dbUser?.id) {
+        throw new Error("No tens permís o no existeix.");
     }
 
-    // Eliminació manual per evitar problemes si no hi ha Cascade en el provider (SQLite)
+    // Primer esborrem els missatges (relació)
     await prisma.message.deleteMany({
         where: { conversationId: id },
     });
 
+    // Després la conversa
     await prisma.conversation.delete({
         where: { id },
     });
 }
-
-
-

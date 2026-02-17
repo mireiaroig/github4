@@ -4,6 +4,8 @@ import { useState, useRef, useEffect } from "react";
 import { Send, Bot, User } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { sendMessage } from "@/app/actions/chat";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 interface Message {
     role: "user" | "assistant";
@@ -70,8 +72,33 @@ export default function ChatMain({ initialMessages = [], conversationId }: { ini
                             <div className={`w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 ${msg.role === "user" ? "bg-slate-900 text-white" : "text-white"}`} style={msg.role === "assistant" ? { backgroundColor: "var(--primary)" } : {}}>
                                 {msg.role === "user" ? <User size={16} /> : <Bot size={16} />}
                             </div>
-                            <div className={`max-w-[80%] px-4 py-2 rounded-2xl text-sm leading-relaxed ${msg.role === "user" ? "bg-slate-100 text-slate-900" : "bg-white border border-slate-100 text-slate-800 shadow-sm"}`}>
-                                {msg.content}
+
+                            <div className={`max-w-[85%] px-5 py-3.5 rounded-2xl text-sm leading-relaxed shadow-sm
+                                ${msg.role === "user"
+                                    ? "bg-slate-100 text-slate-900 rounded-tr-sm"
+                                    : "bg-white border border-slate-100 text-slate-800 rounded-tl-sm"
+                                }`}>
+
+                                {msg.role === "user" ? (
+                                    <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+                                ) : (
+                                    <div className="prose prose-sm prose-slate max-w-none break-words
+                                        prose-p:leading-7 prose-p:mb-3 last:prose-p:mb-0
+                                        prose-ul:my-2 prose-li:my-0.5
+                                        prose-headings:font-semibold prose-headings:text-slate-900 prose-headings:mt-4 prose-headings:mb-2
+                                        prose-strong:font-semibold prose-strong:text-slate-900
+                                        prose-a:text-blue-600 prose-a:no-underline hover:prose-a:underline
+                                        ">
+                                        <ReactMarkdown
+                                            remarkPlugins={[remarkGfm]}
+                                            components={{
+                                                a: ({ node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />
+                                            }}
+                                        >
+                                            {msg.content}
+                                        </ReactMarkdown>
+                                    </div>
+                                )}
                             </div>
                         </div>
                     ))}
